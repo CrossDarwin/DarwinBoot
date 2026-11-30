@@ -782,6 +782,33 @@ VerifyPackedSector (
 }
 
 STATIC
+UINTN
+CollectUnreleasedInputs (
+  CONST DARWIN_LOADER_INPUT  *Inputs,
+  BOOLEAN                    ReleasePayloadDiskOutside,
+  DARWIN_PHYS_RANGE          *Exclude
+  )
+{
+  UINTN  Count = 0;
+  UINTN  I;
+
+  for (I = 0; I < DARWIN_INPUT_COUNT; I++) {
+    BOOLEAN  Verified;
+    BOOLEAN  Allowed;
+
+    if (Inputs[I].Size == 0) { continue; }
+    Verified = (Inputs[I].State & DARWIN_INPUT_VERIFIED) != 0;
+    Allowed = (I == DARWIN_INPUT_PAYLOAD_DISK) ? (ReleasePayloadDiskOutside && Verified) : Verified;
+    if (!Allowed) {
+      Exclude[Count].Base = Inputs[I].Base;
+      Exclude[Count].Size = Inputs[I].Size;
+      Count++;
+    }
+  }
+  return Count;
+}
+
+STATIC
 VOID
 LocateInputs (CONST UNIXNU_LOADER_BOOT_REQUEST *Request, UINT64 Tree, DARWIN_LOADER_INPUT *Inputs)
 {
@@ -1146,15 +1173,21 @@ Boot (
   }
   if (OutsideOffset != MAX_UINTN) {
     // As this map gives it; the table XNU reads comes from the map ExitBootServices accepts.
-    SplashTailBytes = ReleaseOutsideSplashTail ?
-                      DarwinReleaseOutsideSplashTail (Map, &MapSize, Capacity, Stride, Address, WindowSize, Video[0], VideoBytes, SIZE_2MB) : 0;
-    UnusedPilBytes = (UnusedPilCount != 0) ?
-                     DarwinReleaseOutsideReservedRanges (Map, &MapSize, Capacity, Stride, Address, WindowSize, UnusedPil, UnusedPilCount) : 0;
-    OutsideCount = OutsideBootServices
-      ? DarwinOutsideRangesEx (Map, MapSize, Stride, Address, WindowSize, EFI_PAGE_SIZE, EFI_PAGE_SIZE, TRUE,
-                               (UINT8 *)(UINTN)(TreeAddress + OutsideOffset), OutsideCapacity, &OutsideBytes)
-      : DarwinOutsideRanges (Map, MapSize, Stride, Address, WindowSize, SIZE_64KB, SIZE_1MB,
-                             (UINT8 *)(UINTN)(TreeAddress + OutsideOffset), OutsideCapacity, &OutsideBytes);
+    {
+      DARWIN_PHYS_RANGE  InputEx[DARWIN_INPUT_COUNT];
+      UINTN              InputExCount = CollectUnreleasedInputs (Inputs, ReleasePayloadDiskOutside, InputEx);
+      SplashTailBytes = (ReleaseOutsideSplashTail && (FirmwareFdt != 0)) ?
+                        DarwinReleaseOutsideSplashTail (Map, &MapSize, Capacity, Stride, Address, WindowSize,
+                                                        (CONST UINT8 *)(UINTN)FirmwareFdt, Video[0], VideoBytes, SIZE_2MB) : 0;
+      UnusedPilBytes = (UnusedPilCount != 0) ?
+                       DarwinReleaseOutsideReservedRanges (Map, &MapSize, Capacity, Stride, Address, WindowSize, UnusedPil, UnusedPilCount) : 0;
+      OutsideCount = OutsideBootServices
+        ? DarwinOutsideRangesEx (Map, MapSize, Stride, Address, WindowSize, EFI_PAGE_SIZE, EFI_PAGE_SIZE, TRUE,
+                                 InputEx, InputExCount,
+                                 (UINT8 *)(UINTN)(TreeAddress + OutsideOffset), OutsideCapacity, &OutsideBytes)
+        : DarwinOutsideRanges (Map, MapSize, Stride, Address, WindowSize, SIZE_64KB, SIZE_1MB,
+                               (UINT8 *)(UINTN)(TreeAddress + OutsideOffset), OutsideCapacity, &OutsideBytes);
+    }
     Print (L"DARWINBOOT: free memory outside the window: %lu ranges of %lu, 0x%lx bytes (bs=%u splash-tail=0x%lx pil=0x%lx)\n",
            (UINT64)OutsideCount, (UINT64)OutsideCapacity, OutsideBytes,
            OutsideBootServices ? 1U : 0U, SplashTailBytes, UnusedPilBytes);
@@ -1228,17 +1261,23 @@ Boot (
       DarwinWriteInputs ((UINT8 *)(UINTN)(TreeAddress + InputsOffset), Inputs);
     }
     if (OutsideOffset != MAX_UINTN) {
-      if (ReleaseOutsideSplashTail) {
-        DarwinReleaseOutsideSplashTail (Map, &MapSize, Capacity, Stride, Address, WindowSize, Video[0], VideoBytes, SIZE_2MB);
+      {
+        DARWIN_PHYS_RANGE  InputEx[DARWIN_INPUT_COUNT];
+        UINTN              InputExCount = CollectUnreleasedInputs (Inputs, ReleasePayloadDiskOutside, InputEx);
+        if (ReleaseOutsideSplashTail && (FirmwareFdt != 0)) {
+          DarwinReleaseOutsideSplashTail (Map, &MapSize, Capacity, Stride, Address, WindowSize,
+                                          (CONST UINT8 *)(UINTN)FirmwareFdt, Video[0], VideoBytes, SIZE_2MB);
+        }
+        if (UnusedPilCount != 0) {
+          DarwinReleaseOutsideReservedRanges (Map, &MapSize, Capacity, Stride, Address, WindowSize, UnusedPil, UnusedPilCount);
+        }
+        OutsideCount = OutsideBootServices
+          ? DarwinOutsideRangesEx (Map, MapSize, Stride, Address, WindowSize, EFI_PAGE_SIZE, EFI_PAGE_SIZE, TRUE,
+                                   InputEx, InputExCount,
+                                   (UINT8 *)(UINTN)(TreeAddress + OutsideOffset), OutsideCapacity, &OutsideBytes)
+          : DarwinOutsideRanges (Map, MapSize, Stride, Address, WindowSize, SIZE_64KB, SIZE_1MB,
+                                 (UINT8 *)(UINTN)(TreeAddress + OutsideOffset), OutsideCapacity, &OutsideBytes);
       }
-      if (UnusedPilCount != 0) {
-        DarwinReleaseOutsideReservedRanges (Map, &MapSize, Capacity, Stride, Address, WindowSize, UnusedPil, UnusedPilCount);
-      }
-      OutsideCount = OutsideBootServices
-        ? DarwinOutsideRangesEx (Map, MapSize, Stride, Address, WindowSize, EFI_PAGE_SIZE, EFI_PAGE_SIZE, TRUE,
-                                 (UINT8 *)(UINTN)(TreeAddress + OutsideOffset), OutsideCapacity, &OutsideBytes)
-        : DarwinOutsideRanges (Map, MapSize, Stride, Address, WindowSize, SIZE_64KB, SIZE_1MB,
-                               (UINT8 *)(UINTN)(TreeAddress + OutsideOffset), OutsideCapacity, &OutsideBytes);
     }
     if ((Excluded != NULL) &&
         !DescribeWindow (Map, MapSize, Stride, Address, WindowSize, HeadSize, Excluded, ExcludedCapacity, Args, &ExcludedCount)) {

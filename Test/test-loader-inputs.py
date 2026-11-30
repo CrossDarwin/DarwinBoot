@@ -185,12 +185,12 @@ int packed_fat_geom(const UINT8 *base, UINT64 raw, UINT64 *logical, UINT32 *chun
 int packed_fat_chunk(const UINT8 *base, UINT64 raw, UINT32 chunks, UINT32 idx, UINT32 *off, UINT32 *len) {
   return DarwinPackedFatChunk(base, raw, chunks, idx, off, len) ? 1 : 0;
 }
-UINT64 release_splash_tail(void *map, size_t *map_size, size_t cap, size_t stride, UINT64 base, UINT64 size, UINT64 vbase, UINT64 vbytes, UINT64 align) {
-  return DarwinReleaseOutsideSplashTail(map, map_size, cap, stride, base, size, vbase, vbytes, align);
+UINT64 release_splash_tail(void *map, size_t *map_size, size_t cap, size_t stride, UINT64 base, UINT64 size, const UINT8 *fdt, UINT64 vbase, UINT64 vbytes, UINT64 align) {
+  return DarwinReleaseOutsideSplashTail(map, map_size, cap, stride, base, size, fdt, vbase, vbytes, align);
 }
 size_t fdt_unused_pil(const UINT8 *fdt, UINT64 *out_pairs, size_t max_ranges) {
-  DARWIN_PHYS_RANGE r[8];
-  size_t limit = max_ranges < 8 ? max_ranges : 8;
+  DARWIN_PHYS_RANGE r[16];
+  size_t limit = max_ranges < 16 ? max_ranges : 16;
   size_t n = DarwinFdtUnusedPil(fdt, r, limit);
   for (size_t i = 0; i < n; i++) { out_pairs[2 * i] = r[i].Base; out_pairs[2 * i + 1] = r[i].Size; }
   return n;
@@ -235,7 +235,7 @@ size_t record_size(void) { return sizeof(DARWIN_LOADER_INPUT); }
     lib.packed_fat_chunk.restype = ctypes.c_int
     lib.packed_fat_chunk.argtypes = [ctypes.c_char_p, u64, u32, u32, ctypes.POINTER(u32), ctypes.POINTER(u32)]
     lib.release_splash_tail.restype = u64
-    lib.release_splash_tail.argtypes = [ctypes.c_char_p, ctypes.POINTER(size_t), size_t, size_t, u64, u64, u64, u64, u64]
+    lib.release_splash_tail.argtypes = [ctypes.c_char_p, ctypes.POINTER(size_t), size_t, size_t, u64, u64, ctypes.c_char_p, u64, u64, u64]
     lib.fdt_unused_pil.restype = size_t
     lib.fdt_unused_pil.argtypes = [ctypes.c_char_p, ctypes.POINTER(u64), size_t]
     lib.release_reserved_ranges.restype = u64
@@ -566,8 +566,8 @@ size_t record_size(void) { return sizeof(DARWIN_LOADER_INPUT); }
     assert run_outside(copy_st, 0x880000000, 0x10000000) == [(0x87E000000, 0x02000000)]
     assert table_of(copy_st, 0x880000000, 0x10000000) == [(0x882000000, 0x0E000000)]
 
-    # 6. UNXNFAT1 packed FAT geometry & chunk table validation
-    logical_bytes = 256 * 1024 * 1024  # 256 MiB = 256 chunks
+    # 6. UNXNFAT1 packed FAT geometry & full chunk table validation
+    logical_bytes = 256 * 1024 * 1024
     chunk_count = 256
     hdr = b'UNXNFAT1' + struct.pack('<QII', logical_bytes, 1024 * 1024, chunk_count)
     table_end = 24 + chunk_count * 8
@@ -583,28 +583,15 @@ size_t record_size(void) { return sizeof(DARWIN_LOADER_INPUT); }
     assert lib.packed_fat_chunk(raw_blob, len(raw_blob), chunk_count, chunk_count, ctypes.byref(co), ctypes.byref(cl)) == 0
     assert lib.packed_fat_geom(b'BADMAGIC' + raw_blob[8:], len(raw_blob), ctypes.byref(out_log), ctypes.byref(out_cnt)) == 0
     assert lib.packed_fat_geom(raw_blob, table_end - 1, ctypes.byref(out_log), ctypes.byref(out_cnt)) == 0
-    bad_chunk = hdr + struct.pack('<II', table_end, len(raw_blob)) + entries[8:]
-    assert lib.packed_fat_chunk(bad_chunk, len(bad_chunk), chunk_count, 0, ctypes.byref(co), ctypes.byref(cl)) == 0
+    bad_mid = hdr + entries[:10 * 8] + struct.pack('<II', table_end + 9 * 16 + 8, 16) + entries[11 * 8:] + b'\x00' * (chunk_count * 16)
+    assert lib.packed_fat_geom(bad_mid, len(bad_mid), ctypes.byref(out_log), ctypes.byref(out_cnt)) == 0
+    bad_oob = hdr + entries[:5 * 8] + struct.pack('<II', len(raw_blob) - 4, 16) + entries[6 * 8:] + b'\x00' * (chunk_count * 16)
+    assert lib.packed_fat_geom(bad_oob, len(bad_oob), ctypes.byref(out_log), ctypes.byref(out_cnt)) == 0
 
-    # 7. Splash tail reclaim: 0xB8000000+0x2B00000 with 3048x2032x4 FB -> 0xB9800000+0x1300000 (19 MiB)
-    sp_map = pack([(RESERVED, 0xB8000000, 0x02B00000), (FREE, 0xBAB00000, 0x12200000)])
-    sp_buf = ctypes.create_string_buffer(sp_map, len(sp_map) + 4 * STRIDE)
-    sp_sz = size_t(len(sp_map))
-    added = lib.release_splash_tail(sp_buf, ctypes.byref(sp_sz), len(sp_buf), STRIDE,
-                                    0x880004000, 0x180000000, 0xB8000000, 3048 * 2032 * 4, 2 * 1024 * 1024)
-    assert added == 0x01300000, hex(added)
-    assert run_outside(sp_buf.raw[:sp_sz.value], 0x880004000, 0x180000000) == [(0xB9800000, 0x13500000)]
-    tight_map = pack([(RESERVED, 0xB8000000, 0x01800000)])
-    tight_buf = ctypes.create_string_buffer(tight_map, len(tight_map) + 4 * STRIDE)
-    tight_sz = size_t(len(tight_map))
-    assert lib.release_splash_tail(tight_buf, ctypes.byref(tight_sz), len(tight_buf), STRIDE,
-                                   0x880004000, 0x180000000, 0xB8000000, 3048 * 2032 * 4, 2 * 1024 * 1024) == 0
-
-    # 8. Opt-in unused PIL carveouts from FDT /reserved-memory
-    def build_pil_fdt(mpss_disabled):
+    def build_reserved_fdt(nodes, memreserves=()):
         strs = bytearray()
-        def s_off(s):
-            b = s.encode('ascii') + b'\x00'
+        def s_off(nm):
+            b = nm.encode('ascii') + b'\x00'
             i = strs.find(b)
             if i < 0: i = len(strs); strs.extend(b)
             return i
@@ -617,30 +604,55 @@ size_t record_size(void) { return sizeof(DARWIN_LOADER_INPUT); }
             dt.extend(struct.pack('>III', 3, len(val), s_off(nm)) + val)
             while len(dt) % 4: dt.append(0)
         bn(''); bn('reserved-memory')
-        nodes = [
-            ('gunyah_hyp_region@80000000', 0x80000000, 0xA00000, None),
-            ('mpss_region@89800000', 0x8A800000, 0x10800000, 'disabled' if mpss_disabled else 'okay'),
-            ('q6_mpss_dtb_region@9b000000', 0x9B000000, 0x80000, None),
-            ('camera_region@9b300000', 0x9B300000, 0x800000, None),
-            ('video_region@9bb00000', 0x9BB00000, 0x700000, None),
-            ('cvp_region@9c200000', 0x9C200000, 0x700000, None),
-            ('cdsp_region@9c900000', 0x9C900000, 0x2000000, None),
-            ('q6_cdsp_dtb_region@9e900000', 0x9E900000, 0x80000, None),
-            ('adspslpi_region@9ea00000', 0x9EA00000, 0x4680000, None),
-            ('mpss_dsm_region@d4d00000', 0xD4D00000, 0x3300000, None),
-            ('qtee_region@d8300000', 0xD8300000, 0x500000, None),
-        ]
-        for nm, a, sz, st in nodes:
+        for nm, a, sz, st, lbl in nodes:
             bn(nm); pr('reg', struct.pack('>QQ', a, sz))
             if st is not None: pr('status', st.encode('ascii') + b'\x00')
+            if lbl is not None: pr('label', lbl.encode('ascii') + b'\x00')
             en()
         en(); en(); dt.extend(struct.pack('>I', 9))
-        off_s, off_str = 40, 40 + len(dt)
+        rsv = b''.join(struct.pack('>QQ', a, sz) for a, sz in memreserves) + struct.pack('>QQ', 0, 0)
+        off_rsv = 40
+        off_s = off_rsv + len(rsv)
+        off_str = off_s + len(dt)
         tot = off_str + len(strs)
-        return struct.pack('>IIIIIIIIII', 0xD00DFEED, tot, off_s, off_str, 40, 17, 16, 0, len(strs), len(dt)) + dt + strs
+        return struct.pack('>IIIIIIIIII', 0xD00DFEED, tot, off_s, off_str, off_rsv, 17, 16, 0, len(strs), len(dt)) + rsv + dt + strs
 
-    pil_pairs = (u64 * 16)()
-    n_dis = lib.fdt_unused_pil(build_pil_fdt(True), pil_pairs, 8)
+    # 7. FDT-bounded splash tail reclaim
+    splash_fdt = build_reserved_fdt([('splash_region@b8000000', 0xB8000000, 0x02B00000, None, 'cont_splash_region')])
+    sp_map = pack([(RESERVED, 0xB8000000, 0x03000000)])
+    sp_buf = ctypes.create_string_buffer(sp_map, len(sp_map) + 4 * STRIDE)
+    sp_sz = size_t(len(sp_map))
+    added = lib.release_splash_tail(sp_buf, ctypes.byref(sp_sz), len(sp_buf), STRIDE,
+                                    0x880004000, 0x180000000, splash_fdt, 0xB8000000, 3048 * 2032 * 4, 2 * 1024 * 1024)
+    assert added == 0x01300000, hex(added)
+    assert run_outside(sp_buf.raw[:sp_sz.value], 0x880004000, 0x180000000) == [(0xB9800000, 0x01300000)]
+    sp_buf2 = ctypes.create_string_buffer(sp_map, len(sp_map) + 4 * STRIDE)
+    sp_sz2 = size_t(len(sp_map))
+    assert lib.release_splash_tail(sp_buf2, ctypes.byref(sp_sz2), len(sp_buf2), STRIDE,
+                                   0x880004000, 0x180000000, splash_fdt, 0xB8000000, 4 * 1024 * 1024, 2 * 1024 * 1024) == 0x01300000
+    empty_fdt = build_reserved_fdt([])
+    assert lib.release_splash_tail(sp_buf2, ctypes.byref(sp_sz2), len(sp_buf2), STRIDE,
+                                   0x880004000, 0x180000000, empty_fdt, 0xB8000000, 3048 * 2032 * 4, 2 * 1024 * 1024) == 0
+
+    # 8. Opt-in unused PIL carveouts + overlap subtraction against other reserved nodes & /memreserve/
+    def build_pil_fdt(mpss_disabled, extra_nodes=(), memreserves=()):
+        nodes = [
+            ('gunyah_hyp_region@80000000', 0x80000000, 0xA00000, None, None),
+            ('mpss_region@89800000', 0x8A800000, 0x10800000, 'disabled' if mpss_disabled else 'okay', None),
+            ('q6_mpss_dtb_region@9b000000', 0x9B000000, 0x80000, None, None),
+            ('camera_region@9b300000', 0x9B300000, 0x800000, None, None),
+            ('video_region@9bb00000', 0x9BB00000, 0x700000, None, None),
+            ('cvp_region@9c200000', 0x9C200000, 0x700000, None, None),
+            ('cdsp_region@9c900000', 0x9C900000, 0x2000000, None, None),
+            ('q6_cdsp_dtb_region@9e900000', 0x9E900000, 0x80000, None, None),
+            ('adspslpi_region@9ea00000', 0x9EA00000, 0x4680000, None, None),
+            ('mpss_dsm_region@d4d00000', 0xD4D00000, 0x3300000, None, None),
+            ('qtee_region@d8300000', 0xD8300000, 0x500000, None, None),
+        ] + list(extra_nodes)
+        return build_reserved_fdt(nodes, memreserves=memreserves)
+
+    pil_pairs = (u64 * 24)()
+    n_dis = lib.fdt_unused_pil(build_pil_fdt(True), pil_pairs, 12)
     got_dis = [(pil_pairs[2 * i], pil_pairs[2 * i + 1]) for i in range(n_dis)]
     assert got_dis == [
         (0x9B300000, 0x800000), (0x9C200000, 0x700000), (0x9C900000, 0x2000000),
@@ -648,9 +660,20 @@ size_t record_size(void) { return sizeof(DARWIN_LOADER_INPUT); }
     ], [(hex(a), hex(b)) for a, b in got_dis]
     assert sum(b for _, b in got_dis) == 99 * 1024 * 1024
 
-    n_en = lib.fdt_unused_pil(build_pil_fdt(False), pil_pairs, 8)
+    n_en = lib.fdt_unused_pil(build_pil_fdt(False), pil_pairs, 12)
     got_en = [(pil_pairs[2 * i], pil_pairs[2 * i + 1]) for i in range(n_en)]
     assert len(got_en) == 4 and sum(b for _, b in got_en) == int(47.5 * 1024 * 1024)
+
+    ov_fdt = build_pil_fdt(
+        True,
+        extra_nodes=[('tz_overlap@9d000000', 0x9D000000, 0x400000, None, None)],
+        memreserves=[(0x9B300000, 0x200000)],
+    )
+    n_ov = lib.fdt_unused_pil(ov_fdt, pil_pairs, 12)
+    got_ov = [(pil_pairs[2 * i], pil_pairs[2 * i + 1]) for i in range(n_ov)]
+    assert (0x9B500000, 0x600000) in got_ov, [(hex(a), hex(b)) for a, b in got_ov]
+    assert (0x9C900000, 0x700000) in got_ov and (0x9D400000, 0x1500000) in got_ov, [(hex(a), hex(b)) for a, b in got_ov]
+    assert sum(b for _, b in got_ov) == 99 * 1024 * 1024 - 0x600000
 
     pil_map = pack([(RESERVED, a, b) for a, b in got_dis[:-1]] + [(RT_DATA, got_dis[-1][0], got_dis[-1][1])])
     pil_buf = ctypes.create_string_buffer(pil_map, len(pil_map) + 12 * STRIDE)

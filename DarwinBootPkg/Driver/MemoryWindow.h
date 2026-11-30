@@ -29,6 +29,11 @@ DarwinMemoryUsable (UINT32 Type)
   return (Type == EfiConventionalMemory) || (Type == EfiLoaderCode) || (Type == EfiLoaderData);
 }
 
+typedef struct {
+  UINT64  Base;
+  UINT64  Size;
+} DARWIN_PHYS_RANGE;
+
 // Memory types that the UEFI specification returns to the OS after ExitBootServices: conventional, loader, and
 // boot services code/data. Runtime services, reserved, ACPI and MMIO types are never included.
 STATIC
@@ -278,17 +283,19 @@ DarwinWindowExclusions (
 STATIC
 UINTN
 DarwinOutsideRangesEx (
-  CONST VOID  *Map,
-  UINTN       MapSize,
-  UINTN       Stride,
-  UINT64      Base,
-  UINT64      Size,
-  UINT64      Align,
-  UINT64      Minimum,
-  BOOLEAN     IncludeBootServices,
-  UINT8       *Table,
-  UINTN       Capacity,
-  UINT64      *Bytes
+  CONST VOID               *Map,
+  UINTN                    MapSize,
+  UINTN                    Stride,
+  UINT64                   Base,
+  UINT64                   Size,
+  UINT64                   Align,
+  UINT64                   Minimum,
+  BOOLEAN                  IncludeBootServices,
+  CONST DARWIN_PHYS_RANGE  *Exclude,
+  UINTN                    ExcludeCount,
+  UINT8                    *Table,
+  UINTN                    Capacity,
+  UINT64                   *Bytes
   )
 {
   UINTN   Offset;
@@ -326,20 +333,56 @@ DarwinOutsideRangesEx (
     From[0] = Start; To[0] = (End < Base) ? End : Base;
     From[1] = (Start > Limit) ? Start : Limit; To[1] = End;
     for (Piece = 0; Piece < 2; Piece++) {
+      UINT64  SegStart[16];
+      UINT64  SegEnd[16];
+      UINTN   SegCount;
+      UINTN   ExIdx;
+      UINTN   SIdx;
+
       if (From[Piece] >= To[Piece]) { continue; }
-      From[Piece] = (From[Piece] + Align - 1) & ~(Align - 1);
-      To[Piece] &= ~(Align - 1);
-      if ((From[Piece] >= To[Piece]) || (To[Piece] - From[Piece] < Minimum)) { continue; }
-      if (Count < Capacity) {
-        DarwinRangeSet (Table, Count++, From[Piece], To[Piece] - From[Piece]);
-        continue;
+      SegStart[0] = From[Piece];
+      SegEnd[0] = To[Piece];
+      SegCount = 1;
+      for (ExIdx = 0; (Exclude != NULL) && (ExIdx < ExcludeCount); ExIdx++) {
+        UINT64  ExBase = Exclude[ExIdx].Base;
+        UINT64  ExSize = Exclude[ExIdx].Size;
+        UINT64  ExEnd;
+        UINT64  NextStart[16];
+        UINT64  NextEnd[16];
+        UINTN   NextCount = 0;
+
+        if (ExSize == 0) { continue; }
+        ExEnd = (ExSize <= MAX_UINT64 - ExBase) ? (ExBase + ExSize) : MAX_UINT64;
+        ExBase &= ~(UINT64)(EFI_PAGE_SIZE - 1);
+        ExEnd = (ExEnd <= MAX_UINT64 - (EFI_PAGE_SIZE - 1)) ? ((ExEnd + EFI_PAGE_SIZE - 1) & ~(UINT64)(EFI_PAGE_SIZE - 1)) : MAX_UINT64;
+        for (SIdx = 0; SIdx < SegCount; SIdx++) {
+          UINT64  A = SegStart[SIdx];
+          UINT64  B = SegEnd[SIdx];
+          if ((ExEnd <= A) || (ExBase >= B)) {
+            if (NextCount < 16) { NextStart[NextCount] = A; NextEnd[NextCount] = B; NextCount++; }
+          } else {
+            if ((A < ExBase) && (NextCount < 16)) { NextStart[NextCount] = A; NextEnd[NextCount] = ExBase; NextCount++; }
+            if ((ExEnd < B) && (NextCount < 16)) { NextStart[NextCount] = ExEnd; NextEnd[NextCount] = B; NextCount++; }
+          }
+        }
+        SegCount = NextCount;
+        for (SIdx = 0; SIdx < SegCount; SIdx++) { SegStart[SIdx] = NextStart[SIdx]; SegEnd[SIdx] = NextEnd[SIdx]; }
       }
-      Least = 0;
-      for (Index = 1; Index < Capacity; Index++) {
-        if (DarwinRangeSize (Table, Index) < DarwinRangeSize (Table, Least)) { Least = Index; }
-      }
-      if (To[Piece] - From[Piece] > DarwinRangeSize (Table, Least)) {
-        DarwinRangeSet (Table, Least, From[Piece], To[Piece] - From[Piece]);
+      for (SIdx = 0; SIdx < SegCount; SIdx++) {
+        UINT64  A = (SegStart[SIdx] + Align - 1) & ~(Align - 1);
+        UINT64  B = SegEnd[SIdx] & ~(Align - 1);
+        if ((A >= B) || (B - A < Minimum)) { continue; }
+        if (Count < Capacity) {
+          DarwinRangeSet (Table, Count++, A, B - A);
+          continue;
+        }
+        Least = 0;
+        for (Index = 1; Index < Capacity; Index++) {
+          if (DarwinRangeSize (Table, Index) < DarwinRangeSize (Table, Least)) { Least = Index; }
+        }
+        if (B - A > DarwinRangeSize (Table, Least)) {
+          DarwinRangeSet (Table, Least, A, B - A);
+        }
       }
     }
   }
@@ -373,7 +416,7 @@ DarwinOutsideRanges (
   UINT64      *Bytes
   )
 {
-  return DarwinOutsideRangesEx (Map, MapSize, Stride, Base, Size, Align, Minimum, FALSE, Table, Capacity, Bytes);
+  return DarwinOutsideRangesEx (Map, MapSize, Stride, Base, Size, Align, Minimum, FALSE, NULL, 0, Table, Capacity, Bytes);
 }
 
 #endif
