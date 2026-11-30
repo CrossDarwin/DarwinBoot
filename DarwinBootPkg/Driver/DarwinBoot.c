@@ -1140,7 +1140,9 @@ Boot (
   Root->Close (Root); Root = NULL;
   // Every file is read; the block device is asked once more, and only for a tree that wants the record.
   FirmwareFdt = ((InputsOffset != MAX_UINTN) || (OutsideOffset != MAX_UINTN)) ? LocateFirmwareFdt () : 0;
-  if (InputsOffset != MAX_UINTN) { LocateInputs (Request, FirmwareFdt, Inputs); }
+  if ((InputsOffset != MAX_UINTN) || (OutsideOffset != MAX_UINTN)) {
+    LocateInputs (Request, FirmwareFdt, Inputs);
+  }
   Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
   if (EFI_ERROR (Status)) { goto Fail; }
   Print (L"DARWINBOOT: ARM64 va=0x%lx pa=0x%lx args=0x%lx entry=0x%lx owned=0x%lx\n",
@@ -1175,7 +1177,7 @@ Boot (
     // As this map gives it; the table XNU reads comes from the map ExitBootServices accepts.
     {
       DARWIN_PHYS_RANGE  InputEx[DARWIN_INPUT_COUNT];
-      UINTN              InputExCount = CollectUnreleasedInputs (Inputs, ReleasePayloadDiskOutside, InputEx);
+      UINTN              InputExCount = CollectUnreleasedInputs (Inputs, ReleaseOutsidePayload, InputEx);
       SplashTailBytes = (ReleaseOutsideSplashTail && (FirmwareFdt != 0)) ?
                         DarwinReleaseOutsideSplashTail (Map, &MapSize, Capacity, Stride, Address, WindowSize,
                                                         (CONST UINT8 *)(UINTN)FirmwareFdt, Video[0], VideoBytes, SIZE_2MB) : 0;
@@ -1263,7 +1265,7 @@ Boot (
     if (OutsideOffset != MAX_UINTN) {
       {
         DARWIN_PHYS_RANGE  InputEx[DARWIN_INPUT_COUNT];
-        UINTN              InputExCount = CollectUnreleasedInputs (Inputs, ReleasePayloadDiskOutside, InputEx);
+        UINTN              InputExCount = CollectUnreleasedInputs (Inputs, ReleaseOutsidePayload, InputEx);
         if (ReleaseOutsideSplashTail && (FirmwareFdt != 0)) {
           DarwinReleaseOutsideSplashTail (Map, &MapSize, Capacity, Stride, Address, WindowSize,
                                           (CONST UINT8 *)(UINTN)FirmwareFdt, Video[0], VideoBytes, SIZE_2MB);
