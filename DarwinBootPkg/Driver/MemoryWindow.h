@@ -369,8 +369,11 @@ DarwinOutsideRangesEx (
         for (SIdx = 0; SIdx < SegCount; SIdx++) { SegStart[SIdx] = NextStart[SIdx]; SegEnd[SIdx] = NextEnd[SIdx]; }
       }
       for (SIdx = 0; SIdx < SegCount; SIdx++) {
-        UINT64  A = (SegStart[SIdx] + Align - 1) & ~(Align - 1);
-        UINT64  B = SegEnd[SIdx] & ~(Align - 1);
+        UINT64  A;
+        UINT64  B;
+        if (SegStart[SIdx] > MAX_UINT64 - (Align - 1)) { continue; }
+        A = (SegStart[SIdx] + Align - 1) & ~(Align - 1);
+        B = SegEnd[SIdx] & ~(Align - 1);
         if ((A >= B) || (B - A < Minimum)) { continue; }
         if (Count < Capacity) {
           DarwinRangeSet (Table, Count++, A, B - A);

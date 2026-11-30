@@ -176,6 +176,14 @@ size_t outside_ranges(const void *map, size_t size, size_t stride, UINT64 base, 
                       size_t capacity, UINT64 *bytes) {
   return DarwinOutsideRanges(map, size, stride, base, window, 0x10000, 0x100000, table, capacity, bytes);
 }
+size_t outside_bs_excl(const void *map, size_t size, size_t stride, UINT64 base, UINT64 window,
+                       const UINT64 *ex_pairs, size_t ex_count, UINT8 *table, size_t capacity, UINT64 *bytes) {
+  DARWIN_PHYS_RANGE ex[4];
+  size_t n = ex_count < 4 ? ex_count : 4;
+  for (size_t i = 0; i < n; i++) { ex[i].Base = ex_pairs[2 * i]; ex[i].Size = ex_pairs[2 * i + 1]; }
+  return DarwinOutsideRangesEx(map, size, stride, base, window, EFI_PAGE_SIZE, EFI_PAGE_SIZE, TRUE,
+                               n ? ex : NULL, n, table, capacity, bytes);
+}
 int boot_arg_disabled(const CHAR8 *cmdline, const CHAR8 *token) {
   return DarwinBootArgDisabled(cmdline, token) ? 1 : 0;
 }
@@ -227,6 +235,8 @@ size_t record_size(void) { return sizeof(DARWIN_LOADER_INPUT); }
     ]
     lib.outside_ranges.restype = size_t
     lib.outside_ranges.argtypes = [ctypes.c_char_p, size_t, size_t, u64, u64, ctypes.c_char_p, size_t, ctypes.POINTER(u64)]
+    lib.outside_bs_excl.restype = size_t
+    lib.outside_bs_excl.argtypes = [ctypes.c_char_p, size_t, size_t, u64, u64, ctypes.POINTER(u64), size_t, ctypes.c_char_p, size_t, ctypes.POINTER(u64)]
     lib.boot_arg_disabled.restype = ctypes.c_int
     lib.boot_arg_disabled.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
     u32 = ctypes.c_uint32
@@ -682,6 +692,51 @@ size_t record_size(void) { return sizeof(DARWIN_LOADER_INPUT); }
     pil_added = lib.release_reserved_ranges(pil_buf, ctypes.byref(pil_sz), len(pil_buf), STRIDE,
                                             0x880004000, 0x180000000, pil_arr, len(got_dis))
     assert pil_added == 48 * 1024 * 1024, hex(pil_added)
+
+    # 9. Multi-tuple reg (32-byte reg with 2 tuples) subtraction & missing FDT_END fail-closed check
+    def build_multi_reg_fdt(include_end=True):
+        strs = bytearray()
+        def s_off(nm):
+            b = nm.encode('ascii') + b'\x00'
+            i = strs.find(b)
+            if i < 0: i = len(strs); strs.extend(b)
+            return i
+        dt = bytearray()
+        def bn(nm):
+            dt.extend(struct.pack('>I', 1) + nm.encode('ascii') + b'\x00')
+            while len(dt) % 4: dt.append(0)
+        def en(): dt.extend(struct.pack('>I', 2))
+        def pr(nm, val):
+            dt.extend(struct.pack('>III', 3, len(val), s_off(nm)) + val)
+            while len(dt) % 4: dt.append(0)
+        bn(''); bn('reserved-memory')
+        bn('cdsp_region@9c900000'); pr('reg', struct.pack('>QQ', 0x9C900000, 0x2000000)); en()
+        # Second tuple overlaps middle of cdsp_region; MUST be parsed & subtracted
+        bn('multi_tz@80000000'); pr('reg', struct.pack('>QQQQ', 0x80000000, 0x100000, 0x9D000000, 0x400000)); en()
+        en(); en()
+        if include_end: dt.extend(struct.pack('>I', 9))
+        rsv = struct.pack('>QQ', 0, 0)
+        off_rsv, off_s = 40, 56
+        off_str = off_s + len(dt)
+        tot = off_str + len(strs)
+        return struct.pack('>IIIIIIIIII', 0xD00DFEED, tot, off_s, off_str, off_rsv, 17, 16, 0, len(strs), len(dt)) + rsv + dt + strs
+
+    n_mt = lib.fdt_unused_pil(build_multi_reg_fdt(True), pil_pairs, 12)
+    got_mt = [(pil_pairs[2 * i], pil_pairs[2 * i + 1]) for i in range(n_mt)]
+    assert got_mt == [(0x9C900000, 0x700000), (0x9D400000, 0x1500000)], [(hex(a), hex(b)) for a, b in got_mt]
+    assert lib.fdt_unused_pil(build_multi_reg_fdt(False), pil_pairs, 12) == 0
+
+    # 10. Combined outside-bs=1 + payload-disk-outside=0 / unverified payload rollback test
+    comb_map = [(BS_DATA, 0xAA000000, 0x04B00000), (BS_DATA, 0xB0000000, 0x01000000)]
+    recs_rb, copy_rb, rel_rb = describe_out(comb_map, 0x880004000, 0x180000000, True, False,
+                                            [(0xAA000000, 0x04B00000, LOCATED | VERIFIED), (0, 0, 0)])
+    assert not rel_rb
+    ex_arr = (u64 * 2)(0xAA000000, 0x04B00000)
+    out_tbl = ctypes.create_string_buffer(16 * 8)
+    out_tot = u64(0)
+    cnt_rb = lib.outside_bs_excl(copy_rb, len(copy_rb), STRIDE, 0x880004000, 0x180000000, ex_arr, 1, out_tbl, 8, ctypes.byref(out_tot))
+    got_rb = [struct.unpack_from('<QQ', out_tbl.raw, 16 * i) for i in range(cnt_rb)]
+    assert got_rb == [(0xB0000000, 0x01000000)], [(hex(a), hex(b)) for a, b in got_rb]
 
     print(f'PASS: entry argument HOB, device tree initrd range ({len(refused_trees)} refusals, truncated and damaged trees), '
           f'range types, input records and release into the table, 1200 random maps against the model ({released} releases)')
