@@ -435,4 +435,359 @@ DarwinWriteInputs (UINT8 *Table, CONST DARWIN_LOADER_INPUT *Inputs)
   }
 }
 
+
+STATIC
+UINT32
+DarwinLe32 (CONST UINT8 *Bytes)
+{
+  return (UINT32)Bytes[0] | ((UINT32)Bytes[1] << 8) | ((UINT32)Bytes[2] << 16) | ((UINT32)Bytes[3] << 24);
+}
+
+// Packed FAT ("UNXNFAT1", UniXNURamDiskDxe uefi-chunks) header and chunk table parsing.
+#define DARWIN_PACKED_FAT_HEADER  24U
+#define DARWIN_PACKED_FAT_CHUNK   (1024U * 1024U)
+#define DARWIN_PACKED_FAT_LIMIT   (1024ULL * 1024ULL * 1024ULL)
+
+STATIC
+BOOLEAN
+DarwinPackedFatGeometry (
+  CONST UINT8  *Base,
+  UINT64       RawSize,
+  UINT64       *LogicalBytes,
+  UINT32       *ChunkCount
+  )
+{
+  UINT64  Logical;
+  UINT32  ChunkSize;
+  UINT32  Count;
+
+  if ((Base == NULL) || (RawSize < DARWIN_PACKED_FAT_HEADER) || (CompareMem (Base, "UNXNFAT1", 8) != 0)) {
+    return FALSE;
+  }
+  Logical = ReadUnaligned64 ((CONST UINT64 *)(Base + 8));
+  ChunkSize = DarwinLe32 (Base + 16);
+  Count = DarwinLe32 (Base + 20);
+  if ((ChunkSize != DARWIN_PACKED_FAT_CHUNK) || (Logical == 0) || (Logical > DARWIN_PACKED_FAT_LIMIT) ||
+      ((Logical % 512) != 0) ||
+      (Count != (UINT32)((Logical + DARWIN_PACKED_FAT_CHUNK - 1) / DARWIN_PACKED_FAT_CHUNK)) ||
+      ((UINT64)DARWIN_PACKED_FAT_HEADER + (UINT64)Count * 8 > RawSize)) {
+    return FALSE;
+  }
+  *LogicalBytes = Logical;
+  *ChunkCount = Count;
+  return TRUE;
+}
+
+STATIC
+BOOLEAN
+DarwinPackedFatChunk (
+  CONST UINT8  *Base,
+  UINT64       RawSize,
+  UINT32       ChunkCount,
+  UINT32       Index,
+  UINT32       *Offset,
+  UINT32       *Length
+  )
+{
+  UINT32  Off;
+  UINT32  Len;
+
+  if ((Base == NULL) || (Index >= ChunkCount)) { return FALSE; }
+  Off = DarwinLe32 (Base + DARWIN_PACKED_FAT_HEADER + (UINTN)Index * 8);
+  Len = DarwinLe32 (Base + DARWIN_PACKED_FAT_HEADER + (UINTN)Index * 8 + 4);
+  if ((Off < DARWIN_PACKED_FAT_HEADER + ChunkCount * 8) || (Len < 8) || ((UINT64)Off + Len > RawSize)) {
+    return FALSE;
+  }
+  *Offset = Off;
+  *Length = Len;
+  return TRUE;
+}
+
+// Appends synthetic EfiConventionalMemory descriptor(s) for the parts of [First, Last) (already page-aligned)
+// that lie strictly outside [Base, Base + Size). Returns the number of bytes added.
+STATIC
+UINT64
+DarwinAddOutsideConventional (
+  VOID    *Map,
+  UINTN   *MapSize,
+  UINTN   Capacity,
+  UINTN   Stride,
+  UINT64  Base,
+  UINT64  Size,
+  UINT64  First,
+  UINT64  Last
+  )
+{
+  UINT64  Limit;
+  UINT64  PieceBase[2];
+  UINT64  PieceEnd[2];
+  UINTN   PieceCount;
+  UINTN   Index;
+  UINT64  Added;
+
+  if ((First >= Last) || ((First | Last) & (EFI_PAGE_SIZE - 1))) { return 0; }
+  Limit = (Size <= MAX_UINT64 - Base) ? (Base + Size) : MAX_UINT64;
+  PieceCount = 0;
+  {
+    UINT64  BelowEnd = (Last < Base) ? Last : (Base & ~(UINT64)(EFI_PAGE_SIZE - 1));
+    if (First < BelowEnd) {
+      PieceBase[PieceCount] = First;
+      PieceEnd[PieceCount] = BelowEnd;
+      PieceCount++;
+    }
+  }
+  if (Limit <= MAX_UINT64 - (EFI_PAGE_SIZE - 1)) {
+    UINT64  AboveBase = (Limit + EFI_PAGE_SIZE - 1) & ~(UINT64)(EFI_PAGE_SIZE - 1);
+    if (First > AboveBase) { AboveBase = First; }
+    if (AboveBase < Last) {
+      PieceBase[PieceCount] = AboveBase;
+      PieceEnd[PieceCount] = Last;
+      PieceCount++;
+    }
+  }
+  if ((PieceCount == 0) || (Stride < sizeof (EFI_MEMORY_DESCRIPTOR)) ||
+      (*MapSize > Capacity) || ((Capacity - *MapSize) / Stride < PieceCount)) {
+    return 0;
+  }
+  Added = 0;
+  for (Index = 0; Index < PieceCount; Index++) {
+    if (!DarwinMapAddType (Map, MapSize, Capacity, Stride, EfiConventionalMemory, PieceBase[Index], PieceEnd[Index])) {
+      return 0;
+    }
+    Added += PieceEnd[Index] - PieceBase[Index];
+  }
+  return Added;
+}
+
+// Reclaims the unused tail of the EfiReservedMemoryType descriptor holding the GOP framebuffer above
+// ALIGN_UP(VideoBase + VideoBytes, GuardAlign). The active framebuffer [VideoBase, TailStart) stays reserved
+// for boot console, blanking, fallback scanout, and panic screen.
+STATIC
+UINT64
+DarwinReleaseOutsideSplashTail (
+  VOID    *Map,
+  UINTN   *MapSize,
+  UINTN   Capacity,
+  UINTN   Stride,
+  UINT64  Base,
+  UINT64  Size,
+  UINT64  VideoBase,
+  UINT64  VideoBytes,
+  UINT64  GuardAlign
+  )
+{
+  CONST EFI_MEMORY_DESCRIPTOR  *Descriptor;
+  UINTN                        Offset;
+  UINT64                       DescStart;
+  UINT64                       DescEnd;
+  UINT64                       FbEnd;
+  UINT64                       TailStart;
+
+  if ((VideoBase == 0) || (VideoBytes == 0) || (VideoBytes > MAX_UINT64 - VideoBase) ||
+      (GuardAlign < EFI_PAGE_SIZE) || ((GuardAlign & (GuardAlign - 1)) != 0)) {
+    return 0;
+  }
+  FbEnd = VideoBase + VideoBytes;
+  if (FbEnd > MAX_UINT64 - (GuardAlign - 1)) { return 0; }
+  TailStart = (FbEnd + GuardAlign - 1) & ~(GuardAlign - 1);
+  for (Offset = 0; Offset + Stride <= *MapSize; Offset += Stride) {
+    Descriptor = (CONST EFI_MEMORY_DESCRIPTOR *)((CONST UINT8 *)Map + Offset);
+    if ((Descriptor->Type != EfiReservedMemoryType) || (Descriptor->NumberOfPages == 0) ||
+        (Descriptor->NumberOfPages > (MAX_UINT64 - Descriptor->PhysicalStart) / EFI_PAGE_SIZE)) {
+      continue;
+    }
+    DescStart = Descriptor->PhysicalStart;
+    DescEnd = DescStart + Descriptor->NumberOfPages * EFI_PAGE_SIZE;
+    if ((DescStart <= VideoBase) && (FbEnd <= DescEnd)) {
+      if (TailStart >= DescEnd) { return 0; }
+      return DarwinAddOutsideConventional (Map, MapSize, Capacity, Stride, Base, Size, TailStart, DescEnd);
+    }
+  }
+  return 0;
+}
+
+typedef struct {
+  UINT64  Base;
+  UINT64  Size;
+} DARWIN_PHYS_RANGE;
+
+STATIC
+BOOLEAN
+DarwinNodeNameMatch (CONST UINT8 *Name, UINTN NameLen, CONST CHAR8 *Wanted)
+{
+  UINTN  Index;
+
+  for (Index = 0; Wanted[Index] != 0; Index++) {
+    if ((Index >= NameLen) || (Name[Index] != (UINT8)Wanted[Index])) { return FALSE; }
+  }
+  return Index == NameLen;
+}
+
+// Reads up to MaxRanges unused non-macOS PIL carveouts from /reserved-memory of a version 17 FDT.
+// Never includes TZ, HYP, active ADSP, active video_region, gpu_micro_code, AOP, SMEM, hwfence, or LLCC.
+// Modem carveouts (mpss_dsm_region, q6_mpss_dtb_region) are only returned when mpss_region@89800000 is disabled.
+STATIC
+UINTN
+DarwinFdtUnusedPil (CONST UINT8 *Fdt, DARWIN_PHYS_RANGE *Ranges, UINTN MaxRanges)
+{
+  UINT32       Total;
+  UINT32       StructOffset;
+  UINT32       StructSize;
+  UINT32       StringsOffset;
+  UINT32       StringsSize;
+  UINT32       Offset;
+  UINT32       Token;
+  UINT32       Length;
+  UINT32       Name;
+  UINT32       Depth;
+  BOOLEAN      InReserved;
+  UINT32       NodeKind;
+  BOOLEAN      NodeDisabled;
+  BOOLEAN      HasReg;
+  UINT64       RegBase;
+  UINT64       RegSize;
+  BOOLEAN      MpssDisabled;
+  BOOLEAN      NodeIsMpss;
+  UINTN        Count;
+  UINTN        ModemCount;
+  DARWIN_PHYS_RANGE  Modem[4];
+  CONST UINT8  *Struct;
+
+  if ((Fdt == NULL) || (Ranges == NULL) || (MaxRanges == 0) || (DarwinBe32 (Fdt) != 0xD00DFEED)) { return 0; }
+  Total = DarwinBe32 (Fdt + 4);
+  StructOffset = DarwinBe32 (Fdt + 8);
+  StringsOffset = DarwinBe32 (Fdt + 12);
+  StringsSize = DarwinBe32 (Fdt + 32);
+  StructSize = DarwinBe32 (Fdt + 36);
+  if ((Total < 40) || (Total > DARWIN_FDT_LIMIT) || (DarwinBe32 (Fdt + 20) < 17) || (DarwinBe32 (Fdt + 24) > 17) ||
+      (StructOffset < 40) || (StructOffset & 3) || (StructOffset > Total) || (StructSize > Total - StructOffset) ||
+      (StringsOffset < 40) || (StringsOffset > Total) || (StringsSize > Total - StringsOffset)) { return 0; }
+  Struct = Fdt + StructOffset;
+  Depth = 0;
+  InReserved = FALSE;
+  NodeKind = 0;  // 0=ignore, 1=unused non-modem PIL, 2=modem PIL (requires MpssDisabled)
+  NodeDisabled = FALSE;
+  HasReg = FALSE;
+  RegBase = 0;
+  RegSize = 0;
+  MpssDisabled = FALSE;
+  NodeIsMpss = FALSE;
+  Count = 0;
+  ModemCount = 0;
+  for (Offset = 0; StructSize - Offset >= 4; ) {
+    Token = DarwinBe32 (Struct + Offset);
+    Offset += 4;
+    if (Token == 4) { continue; }
+    if (Token == 1) {
+      Name = Offset;
+      while ((Offset < StructSize) && (Struct[Offset] != 0)) { Offset++; }
+      if (Offset >= StructSize) { return 0; }
+      Depth++;
+      if ((Depth == 2) && DarwinNodeNameMatch (Struct + Name, Offset - Name, "reserved-memory")) {
+        InReserved = TRUE;
+      } else if (InReserved && (Depth == 3)) {
+        UINTN  NameLen = Offset - Name;
+        NodeKind = 0;
+        NodeDisabled = FALSE;
+        HasReg = FALSE;
+        NodeIsMpss = DarwinNodeNameMatch (Struct + Name, NameLen, "mpss_region@89800000");
+        if (DarwinNodeNameMatch (Struct + Name, NameLen, "camera_region@9b300000") ||
+            DarwinNodeNameMatch (Struct + Name, NameLen, "cvp_region@9c200000") ||
+            DarwinNodeNameMatch (Struct + Name, NameLen, "cdsp_region@9c900000") ||
+            DarwinNodeNameMatch (Struct + Name, NameLen, "q6_cdsp_dtb_region@9e900000")) {
+          NodeKind = 1;
+        } else if (DarwinNodeNameMatch (Struct + Name, NameLen, "mpss_dsm_region@d4d00000") ||
+                   DarwinNodeNameMatch (Struct + Name, NameLen, "q6_mpss_dtb_region@9b000000")) {
+          NodeKind = 2;
+        }
+      }
+      Offset = (Offset + 4) & ~3U;
+      if (Offset > StructSize) { return 0; }
+      continue;
+    }
+    if (Token == 2) {
+      if (Depth == 0) { return 0; }
+      if (InReserved && (Depth == 3)) {
+        if (NodeIsMpss && NodeDisabled) { MpssDisabled = TRUE; }
+        if (!NodeDisabled && HasReg && (RegSize != 0) && (RegSize <= MAX_UINT64 - RegBase)) {
+          if ((NodeKind == 1) && (Count < MaxRanges)) {
+            Ranges[Count].Base = RegBase;
+            Ranges[Count].Size = RegSize;
+            Count++;
+          } else if ((NodeKind == 2) && (ModemCount < 4)) {
+            Modem[ModemCount].Base = RegBase;
+            Modem[ModemCount].Size = RegSize;
+            ModemCount++;
+          }
+        }
+        NodeKind = 0;
+        NodeIsMpss = FALSE;
+      } else if (InReserved && (Depth == 2)) {
+        InReserved = FALSE;
+      }
+      Depth--;
+      if (Depth == 0) { break; }
+      continue;
+    }
+    if (Token != 3) { break; }
+    if ((Depth == 0) || (StructSize - Offset < 8)) { return 0; }
+    Length = DarwinBe32 (Struct + Offset);
+    Name = DarwinBe32 (Struct + Offset + 4);
+    Offset += 8;
+    if ((Length > StructSize - Offset) || (((Length + 3) & ~3U) > StructSize - Offset)) { return 0; }
+    if (InReserved && (Depth == 3) && ((NodeKind != 0) || NodeIsMpss)) {
+      if (DarwinFdtName (Fdt + StringsOffset, StringsSize, Name, "status", sizeof ("status"))) {
+        if ((Length == 9) && (CompareMem (Struct + Offset, "disabled", 9) == 0)) { NodeDisabled = TRUE; }
+      } else if ((NodeKind != 0) && (Length == 16) &&
+                 DarwinFdtName (Fdt + StringsOffset, StringsSize, Name, "reg", sizeof ("reg"))) {
+        RegBase = ((UINT64)DarwinBe32 (Struct + Offset) << 32) | DarwinBe32 (Struct + Offset + 4);
+        RegSize = ((UINT64)DarwinBe32 (Struct + Offset + 8) << 32) | DarwinBe32 (Struct + Offset + 12);
+        HasReg = TRUE;
+      }
+    }
+    Offset += (Length + 3) & ~3U;
+  }
+  if (MpssDisabled) {
+    UINTN  Index;
+    for (Index = 0; (Index < ModemCount) && (Count < MaxRanges); Index++) {
+      Ranges[Count++] = Modem[Index];
+    }
+  }
+  return Count;
+}
+
+// Offers verified EfiReservedMemoryType ranges outside the window to DarwinOutsideRanges by appending synthetic
+// EfiConventionalMemory descriptors. Only ranges wholly covered by EfiReservedMemoryType are accepted.
+STATIC
+UINT64
+DarwinReleaseOutsideReservedRanges (
+  VOID                     *Map,
+  UINTN                    *MapSize,
+  UINTN                    Capacity,
+  UINTN                    Stride,
+  UINT64                   Base,
+  UINT64                   Size,
+  CONST DARWIN_PHYS_RANGE  *Ranges,
+  UINTN                    Count
+  )
+{
+  UINTN   Index;
+  UINT64  First;
+  UINT64  Last;
+  UINT64  Total;
+
+  Total = 0;
+  for (Index = 0; Index < Count; Index++) {
+    if ((Ranges[Index].Size == 0) || (Ranges[Index].Size > MAX_UINT64 - Ranges[Index].Base) ||
+        (Ranges[Index].Base > MAX_UINT64 - (EFI_PAGE_SIZE - 1))) { continue; }
+    First = (Ranges[Index].Base + EFI_PAGE_SIZE - 1) & ~(UINT64)(EFI_PAGE_SIZE - 1);
+    Last = (Ranges[Index].Base + Ranges[Index].Size) & ~(UINT64)(EFI_PAGE_SIZE - 1);
+    if ((First >= Last) || (DarwinRangeType (Map, *MapSize, Stride, First, Last) != EfiReservedMemoryType)) {
+      continue;
+    }
+    Total += DarwinAddOutsideConventional (Map, MapSize, Capacity, Stride, Base, Size, First, Last);
+  }
+  return Total;
+}
+
 #endif

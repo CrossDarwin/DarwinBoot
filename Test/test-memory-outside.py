@@ -66,6 +66,9 @@ static void WriteUnaligned64(UINT64 *p, UINT64 v) { memcpy(p, &v, 8); }
 size_t outside(const void *map, size_t size, size_t stride, UINT64 base, UINT64 window, UINT8 *table, size_t capacity, UINT64 *bytes) {
   return DarwinOutsideRanges(map, size, stride, base, window, 0x10000, 0x100000, table, capacity, bytes);
 }
+size_t outside_bs(const void *map, size_t size, size_t stride, UINT64 base, UINT64 window, UINT8 *table, size_t capacity, UINT64 *bytes) {
+  return DarwinOutsideRangesEx(map, size, stride, base, window, EFI_PAGE_SIZE, EFI_PAGE_SIZE, TRUE, table, capacity, bytes);
+}
 UINT64 unused_start(const void *m, size_t s, size_t t) { UINT64 u; return DarwinWindowStart(m, s, t, 0x200000, 0, 1, 1, MAX_UINT64, 0, &u) + DarwinWindowUsable(m, s, t, 0, 0) + DARWIN_WINDOW_RESERVE(0); }
 size_t unused_exclusions(const void *m, size_t s, size_t t, UINT8 *table, UINT64 *e) { return DarwinWindowExclusions(m, s, t, 0, 0, table, 0, e); }
 ''')
@@ -76,6 +79,8 @@ size_t unused_exclusions(const void *m, size_t s, size_t t, UINT8 *table, UINT64
     u64, size_t = ctypes.c_uint64, ctypes.c_size_t
     lib.outside.restype = size_t
     lib.outside.argtypes = [ctypes.c_char_p, size_t, size_t, u64, u64, ctypes.c_char_p, size_t, ctypes.POINTER(u64)]
+    lib.outside_bs.restype = size_t
+    lib.outside_bs.argtypes = [ctypes.c_char_p, size_t, size_t, u64, u64, ctypes.c_char_p, size_t, ctypes.POINTER(u64)]
 
     def run(descriptors, base, size, capacity):
         table = ctypes.create_string_buffer(b'\xff' * (16 * capacity + 1), 16 * capacity + 1)
@@ -111,4 +116,43 @@ size_t unused_exclusions(const void *m, size_t s, size_t t, UINT8 *table, UINT64
         size = random.randrange(0x1000, cursor + MIB, 0x1000)
         capacity = random.randrange(1, 9)
         assert run(descriptors, base, size, capacity) == reference(descriptors, base, size, capacity), (descriptors, base, size, capacity)
+    def run_bs(descriptors, base, size, capacity):
+        table = ctypes.create_string_buffer(b'\xff' * (16 * capacity + 1), 16 * capacity + 1)
+        total = u64(0)
+        blob = pack(descriptors)
+        count = lib.outside_bs(blob, len(blob), STRIDE, base, size, ctypes.cast(ctypes.byref(table, 1), ctypes.c_char_p), capacity, ctypes.byref(total))
+        pairs = [struct.unpack_from('<QQ', table.raw, 1 + 16 * i) for i in range(capacity)]
+        assert all(pair == (0, 0) for pair in pairs[count:])
+        assert total.value == sum(length for _, length in pairs[:count])
+        return pairs[:count]
+
+    # IncludeBootServices=TRUE + 4K align/min: reclaims BsCode/BsData/LoaderCode/LoaderData & sub-1M gaps,
+    # while strictly excluding RuntimeServicesCode/Data and Reserved.
+    RT_CODE, RT_DATA, BS_CODE, LOADER_CODE = 5, 6, 3, 1
+    bs_map = [
+        (FREE, 0x811D0000, 0x00030000),       # 192 KiB (< 1 MiB)
+        (BS_DATA, 0xA7000000, 0x00601000),    # UEFI FD + vectors
+        (RT_DATA, 0xA7601000, 0x00001000),    # Info Blk (MUST stay excluded!)
+        (BS_DATA, 0xA7602000, 0x00003000),    # MMU PageTables
+        (RT_DATA, 0xA7605000, 0x00008000),    # Log Buffer (MUST stay excluded!)
+        (BS_DATA, 0xA760D000, 0x009F3000),    # Stack + Heaps + FV
+        (FREE, 0xBAB00000, 0x01000000),       # DXE free
+        (BS_CODE, 0xBBB00000, 0x00400000),    # DXE drivers
+        (LOADER_CODE, 0xBBF00000, 0x00100000),# DarwinBoot.efi
+        (BS_DATA, 0xBC000000, 0x01700000),    # DARWIN_INPUT_INITRD (23 MiB)
+        (RT_CODE, 0xBD700000, 0x00100000),    # Runtime driver (MUST stay excluded!)
+        (FREE, 0xBD800000, 0x02800000),       # DXE free
+        (FREE, 0xE671D000, 0x190E3000),       # Unaligned 4K start (previously lost 12 KiB to 64K align!)
+    ]
+    got_bs = run_bs(bs_map, 0x880004000, 0x180000000, 16)
+    assert got_bs == [
+        (0x811D0000, 0x00030000),
+        (0xA7000000, 0x00601000),
+        (0xA7602000, 0x00003000),
+        (0xA760D000, 0x009F3000),
+        (0xBAB00000, 0x02C00000),
+        (0xBD800000, 0x02800000),
+        (0xE671D000, 0x190E3000),
+    ], [(hex(a), hex(b)) for a, b in got_bs]
+
 print('PASS: free memory outside the window: sheng layout, clipping at the window, table overflow keeps the largest, 600 random maps')

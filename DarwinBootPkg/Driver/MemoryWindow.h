@@ -29,6 +29,51 @@ DarwinMemoryUsable (UINT32 Type)
   return (Type == EfiConventionalMemory) || (Type == EfiLoaderCode) || (Type == EfiLoaderData);
 }
 
+// Memory types that the UEFI specification returns to the OS after ExitBootServices: conventional, loader, and
+// boot services code/data. Runtime services, reserved, ACPI and MMIO types are never included.
+STATIC
+BOOLEAN
+DarwinMemoryOutsideReleasable (UINT32 Type)
+{
+  return DarwinMemoryUsable (Type) || (Type == EfiBootServicesCode) || (Type == EfiBootServicesData);
+}
+
+STATIC
+BOOLEAN
+DarwinOutsideDescriptorRange (CONST EFI_MEMORY_DESCRIPTOR *Descriptor, BOOLEAN IncludeBootServices, UINT64 *Start, UINT64 *End)
+{
+  if ((IncludeBootServices ? !DarwinMemoryOutsideReleasable (Descriptor->Type) : (Descriptor->Type != EfiConventionalMemory)) ||
+      (Descriptor->NumberOfPages == 0) ||
+      (Descriptor->NumberOfPages > (MAX_UINT64 - Descriptor->PhysicalStart) / EFI_PAGE_SIZE)) {
+    return FALSE;
+  }
+  *Start = Descriptor->PhysicalStart;
+  *End = Descriptor->PhysicalStart + Descriptor->NumberOfPages * EFI_PAGE_SIZE;
+  return TRUE;
+}
+
+STATIC
+UINT64
+DarwinOutsideRunEnd (CONST VOID *Map, UINTN Size, UINTN Stride, BOOLEAN IncludeBootServices, UINT64 Address, UINT64 Limit)
+{
+  UINTN    Offset;
+  UINT64   Start;
+  UINT64   End;
+  BOOLEAN  Extended;
+
+  do {
+    Extended = FALSE;
+    for (Offset = 0; (Offset + Stride <= Size) && (Address < Limit); Offset += Stride) {
+      if (DarwinOutsideDescriptorRange ((CONST EFI_MEMORY_DESCRIPTOR *)((CONST UINT8 *)Map + Offset), IncludeBootServices, &Start, &End) &&
+          (Start <= Address) && (Address < End)) {
+        Address = End;
+        Extended = TRUE;
+      }
+    }
+  } while (Extended && (Address < Limit));
+  return (Address < Limit) ? Address : Limit;
+}
+
 // The byte range of a descriptor that counts: usable memory, or free memory only. FALSE for every other
 // descriptor and for one whose size leaves the address space.
 STATIC
@@ -232,7 +277,7 @@ DarwinWindowExclusions (
 // Returns the number of ranges and their bytes.
 STATIC
 UINTN
-DarwinOutsideRanges (
+DarwinOutsideRangesEx (
   CONST VOID  *Map,
   UINTN       MapSize,
   UINTN       Stride,
@@ -240,6 +285,7 @@ DarwinOutsideRanges (
   UINT64      Size,
   UINT64      Align,
   UINT64      Minimum,
+  BOOLEAN     IncludeBootServices,
   UINT8       *Table,
   UINTN       Capacity,
   UINT64      *Bytes
@@ -266,7 +312,7 @@ DarwinOutsideRanges (
     Found = FALSE;
     Next = MAX_UINT64;
     for (Offset = 0; Offset + Stride <= MapSize; Offset += Stride) {
-      if (DarwinDescriptorRange ((CONST EFI_MEMORY_DESCRIPTOR *)((CONST UINT8 *)Map + Offset), TRUE, &Start, &End) &&
+      if (DarwinOutsideDescriptorRange ((CONST EFI_MEMORY_DESCRIPTOR *)((CONST UINT8 *)Map + Offset), IncludeBootServices, &Start, &End) &&
           (End > Cursor)) {
         if (Start < Cursor) { Start = Cursor; }
         if (Start < Next) { Next = Start; Found = TRUE; }
@@ -274,7 +320,7 @@ DarwinOutsideRanges (
     }
     if (!Found) { break; }
     Start = Next;
-    End = DarwinRunEnd (Map, MapSize, Stride, TRUE, Start, MAX_UINT64);
+    End = DarwinOutsideRunEnd (Map, MapSize, Stride, IncludeBootServices, Start, MAX_UINT64);
     if (End <= Start) { break; }
     // The parts of the run below and above the window.
     From[0] = Start; To[0] = (End < Base) ? End : Base;
@@ -310,6 +356,24 @@ DarwinOutsideRanges (
     else { DarwinRangeSet (Table, Index, 0, 0); }
   }
   return Count;
+}
+
+STATIC
+UINTN
+DarwinOutsideRanges (
+  CONST VOID  *Map,
+  UINTN       MapSize,
+  UINTN       Stride,
+  UINT64      Base,
+  UINT64      Size,
+  UINT64      Align,
+  UINT64      Minimum,
+  UINT8       *Table,
+  UINTN       Capacity,
+  UINT64      *Bytes
+  )
+{
+  return DarwinOutsideRangesEx (Map, MapSize, Stride, Base, Size, Align, Minimum, FALSE, Table, Capacity, Bytes);
 }
 
 #endif

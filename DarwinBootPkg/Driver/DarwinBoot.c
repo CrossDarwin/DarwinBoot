@@ -11,6 +11,7 @@
 #include <Guid/HobList.h>
 #include <Protocol/UniXNULoader.h>
 #include <Protocol/BlockIo.h>
+#include <Protocol/Decompress.h>
 #include <Protocol/LoadedImage.h>
 #include <Protocol/GraphicsOutput.h>
 #include <Protocol/SimpleFileSystem.h>
@@ -456,7 +457,7 @@ GetMap (EFI_MEMORY_DESCRIPTOR **Map, UINTN *Capacity, UINTN *Size, UINTN *Key, U
     Status = gBS->GetMemoryMap (Size, *Map, Key, Stride, &Version);
     if (Status != EFI_BUFFER_TOO_SMALL) { return Status; }
     if (*Map != NULL) { FreePool (*Map); }
-    *Capacity = *Size + 32 * sizeof (EFI_MEMORY_DESCRIPTOR);
+    *Capacity = *Size + 48 * sizeof (EFI_MEMORY_DESCRIPTOR);
     *Map = AllocatePool (*Capacity);
     if (*Map == NULL) { return EFI_OUT_OF_RESOURCES; }
   }
@@ -720,17 +721,80 @@ STATIC CONST EFI_GUID mEntryArgumentHobGuid = {
 // device publishes it; it counts as verified when the boot volume's block device has exactly that size and
 // reads its first and last sector from that memory, which is touched only once the size matches.
 STATIC
-VOID
-LocateInputs (CONST UNIXNU_LOADER_BOOT_REQUEST *Request, DARWIN_LOADER_INPUT *Inputs)
+UINT64
+LocateFirmwareFdt (VOID)
 {
-  EFI_BLOCK_IO_PROTOCOL  *BlockIo;
-  VOID                   *Hob;
-  UINTN                  HobSize;
-  UINT64                 Tree;
-  UINT64                 Start;
-  UINT64                 End;
-  UINT64                 Size;
-  UINT8                  Sector[512];
+  VOID    *Hob;
+  UINTN   HobSize;
+  UINT64  Tree;
+
+  Hob = NULL;
+  if (EFI_ERROR (EfiGetSystemConfigurationTable (&gEfiHobListGuid, &Hob)) || (Hob == NULL)) { return 0; }
+  HobSize = DarwinHobListSize (Hob, (UINT64)(UINTN)Hob, SIZE_16MB);
+  if ((HobSize == 0) || !DarwinHobValue (Hob, HobSize, (CONST UINT8 *)&mEntryArgumentHobGuid, &Tree) ||
+      (Tree == 0) || (Tree & 3)) { return 0; }
+  return Tree;
+}
+
+STATIC
+BOOLEAN
+VerifyPackedSector (
+  EFI_DECOMPRESS_PROTOCOL  *Decompress,
+  CONST UINT8              *Base,
+  UINT64                   RawSize,
+  UINT64                   LogicalBytes,
+  UINT32                   ChunkCount,
+  UINT32                   ChunkIndex,
+  EFI_BLOCK_IO_PROTOCOL    *BlockIo,
+  EFI_LBA                  Lba,
+  UINT32                   OffsetInChunk
+  )
+{
+  UINT32   Offset;
+  UINT32   Length;
+  UINT32   DestBytes;
+  UINT32   ScratchBytes;
+  UINT64   Remaining;
+  UINT32   Expected;
+  UINT8    *Dest;
+  VOID     *Scratch;
+  UINT8    Sector[512];
+  BOOLEAN  Match;
+
+  if (!DarwinPackedFatChunk (Base, RawSize, ChunkCount, ChunkIndex, &Offset, &Length)) { return FALSE; }
+  Remaining = LogicalBytes - (UINT64)ChunkIndex * DARWIN_PACKED_FAT_CHUNK;
+  Expected = (Remaining < DARWIN_PACKED_FAT_CHUNK) ? (UINT32)Remaining : DARWIN_PACKED_FAT_CHUNK;
+  if ((OffsetInChunk > Expected) || (Expected - OffsetInChunk < sizeof (Sector))) { return FALSE; }
+  if (EFI_ERROR (Decompress->GetInfo (Decompress, (VOID *)(Base + Offset), Length, &DestBytes, &ScratchBytes)) ||
+      (DestBytes != Expected)) { return FALSE; }
+  Dest = AllocatePool (DestBytes);
+  Scratch = (ScratchBytes != 0) ? AllocatePool (ScratchBytes) : NULL;
+  Match = FALSE;
+  if ((Dest != NULL) && ((ScratchBytes == 0) || (Scratch != NULL)) &&
+      !EFI_ERROR (Decompress->Decompress (Decompress, (VOID *)(Base + Offset), Length, Dest, DestBytes, Scratch, ScratchBytes)) &&
+      !EFI_ERROR (BlockIo->ReadBlocks (BlockIo, BlockIo->Media->MediaId, Lba, sizeof (Sector), Sector)) &&
+      (CompareMem (Sector, Dest + OffsetInChunk, sizeof (Sector)) == 0)) {
+    Match = TRUE;
+  }
+  if (Scratch != NULL) { FreePool (Scratch); }
+  if (Dest != NULL) { FreePool (Dest); }
+  return Match;
+}
+
+STATIC
+VOID
+LocateInputs (CONST UNIXNU_LOADER_BOOT_REQUEST *Request, UINT64 Tree, DARWIN_LOADER_INPUT *Inputs)
+{
+  EFI_BLOCK_IO_PROTOCOL    *BlockIo;
+  EFI_DECOMPRESS_PROTOCOL  *Decompress;
+  UINT64                   Start;
+  UINT64                   End;
+  UINT64                   RawSize;
+  UINT64                   Size;
+  UINT64                   LogicalBytes;
+  UINT32                   ChunkCount;
+  UINT32                   LastChunkBytes;
+  UINT8                    Sector[512];
 
   ZeroMem (Inputs, DARWIN_INPUT_COUNT * sizeof (*Inputs));
   if ((Request->Ramdisk != NULL) && (Request->RamdiskSize != 0)) {
@@ -738,14 +802,25 @@ LocateInputs (CONST UNIXNU_LOADER_BOOT_REQUEST *Request, DARWIN_LOADER_INPUT *In
     Inputs[DARWIN_INPUT_INITRD].Size = Request->RamdiskSize;
     Inputs[DARWIN_INPUT_INITRD].State = DARWIN_INPUT_LOCATED | DARWIN_INPUT_VERIFIED;
   }
-  Hob = NULL;
-  if (EFI_ERROR (EfiGetSystemConfigurationTable (&gEfiHobListGuid, &Hob)) || (Hob == NULL)) { return; }
-  HobSize = DarwinHobListSize (Hob, (UINT64)(UINTN)Hob, SIZE_16MB);
-  if ((HobSize == 0) || !DarwinHobValue (Hob, HobSize, (CONST UINT8 *)&mEntryArgumentHobGuid, &Tree) ||
-      (Tree == 0) || (Tree & 3) || !DarwinFdtInitrd ((CONST UINT8 *)(UINTN)Tree, &Start, &End)) { return; }
-  Size = End - Start;
-  if ((Size > MAX_UINT64 - 511) || (ALIGN_VALUE (Size, 512) > MAX_UINT64 - Start)) { return; }
-  Size = ALIGN_VALUE (Size, 512);
+  if ((Tree == 0) || !DarwinFdtInitrd ((CONST UINT8 *)(UINTN)Tree, &Start, &End)) { return; }
+  RawSize = End - Start;
+  if (DarwinPackedFatGeometry ((CONST UINT8 *)(UINTN)Start, RawSize, &LogicalBytes, &ChunkCount)) {
+    Inputs[DARWIN_INPUT_PAYLOAD_DISK].Base = Start;
+    Inputs[DARWIN_INPUT_PAYLOAD_DISK].Size = RawSize;
+    Inputs[DARWIN_INPUT_PAYLOAD_DISK].State = DARWIN_INPUT_LOCATED;
+    if (EFI_ERROR (gBS->HandleProtocol (Request->Volume, &gEfiBlockIoProtocolGuid, (VOID **)&BlockIo)) ||
+        (BlockIo->Media == NULL) || BlockIo->Media->LogicalPartition || !BlockIo->Media->MediaPresent ||
+        (BlockIo->Media->BlockSize != sizeof (Sector)) || (BlockIo->Media->LastBlock != LogicalBytes / sizeof (Sector) - 1)) { return; }
+    if (EFI_ERROR (gBS->LocateProtocol (&gEfiDecompressProtocolGuid, NULL, (VOID **)&Decompress)) || (Decompress == NULL)) { return; }
+    LastChunkBytes = (UINT32)(LogicalBytes - (UINT64)(ChunkCount - 1) * DARWIN_PACKED_FAT_CHUNK);
+    if (!VerifyPackedSector (Decompress, (CONST UINT8 *)(UINTN)Start, RawSize, LogicalBytes, ChunkCount, 0, BlockIo, 0, 0) ||
+        !VerifyPackedSector (Decompress, (CONST UINT8 *)(UINTN)Start, RawSize, LogicalBytes, ChunkCount, ChunkCount - 1,
+                             BlockIo, BlockIo->Media->LastBlock, LastChunkBytes - sizeof (Sector))) { return; }
+    Inputs[DARWIN_INPUT_PAYLOAD_DISK].State |= DARWIN_INPUT_VERIFIED;
+    return;
+  }
+  if ((RawSize > MAX_UINT64 - 511) || (ALIGN_VALUE (RawSize, 512) > MAX_UINT64 - Start)) { return; }
+  Size = ALIGN_VALUE (RawSize, 512);
   Inputs[DARWIN_INPUT_PAYLOAD_DISK].Base = Start;
   Inputs[DARWIN_INPUT_PAYLOAD_DISK].Size = Size;
   Inputs[DARWIN_INPUT_PAYLOAD_DISK].State = DARWIN_INPUT_LOCATED;
@@ -827,6 +902,15 @@ Boot (
   UINT64                          OutsideBytes;
   DARWIN_LOADER_INPUT             Inputs[DARWIN_INPUT_COUNT];
   BOOLEAN                         ReleaseOutsidePayload;
+  BOOLEAN                         OutsideBootServices;
+  BOOLEAN                         ReleaseOutsideSplashTail;
+  BOOLEAN                         ReleaseOutsideUnusedPil;
+  UINT64                          FirmwareFdt;
+  UINT64                          VideoBytes;
+  UINT64                          SplashTailBytes;
+  UINT64                          UnusedPilBytes;
+  DARWIN_PHYS_RANGE               UnusedPil[8];
+  UINTN                           UnusedPilCount;
 
   (VOID)This;
   if ((Request == NULL) || (Request->Volume == NULL) || (Request->KernelPath == NULL)) { return EFI_INVALID_PARAMETER; }
@@ -1028,13 +1112,24 @@ Boot (
   FreePool (TreePath); TreePath = NULL;
   Root->Close (Root); Root = NULL;
   // Every file is read; the block device is asked once more, and only for a tree that wants the record.
-  if (InputsOffset != MAX_UINTN) { LocateInputs (Request, Inputs); }
+  FirmwareFdt = ((InputsOffset != MAX_UINTN) || (OutsideOffset != MAX_UINTN)) ? LocateFirmwareFdt () : 0;
+  if (InputsOffset != MAX_UINTN) { LocateInputs (Request, FirmwareFdt, Inputs); }
   Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
   if (EFI_ERROR (Status)) { goto Fail; }
   Print (L"DARWINBOOT: ARM64 va=0x%lx pa=0x%lx args=0x%lx entry=0x%lx owned=0x%lx\n",
          Kernel.Base, Address, ArgsAddress, Address + Kernel.Entry - Kernel.Base, (UINT64)WindowSize);
   ReleaseOutsidePayload = (InputsOffset != MAX_UINTN) && (OutsideOffset != MAX_UINTN) &&
                           !DarwinBootArgDisabled (CommandLine, "payload-disk-outside=0");
+  OutsideBootServices = (OutsideOffset != MAX_UINTN) &&
+                        !DarwinBootArgDisabled (CommandLine, "outside-bs=0");
+  ReleaseOutsideSplashTail = (OutsideOffset != MAX_UINTN) &&
+                             !DarwinBootArgDisabled (CommandLine, "outside-splash-tail=0");
+  ReleaseOutsideUnusedPil = (OutsideOffset != MAX_UINTN) &&
+                            DarwinBootArgDisabled (CommandLine, "outside-unused-pil=1");
+  VideoBytes = ((Video[0] != 0) && (Video[2] != 0) && (Video[4] != 0) && (Video[2] <= MAX_UINT64 / Video[4])) ?
+               (Video[2] * Video[4]) : 0;
+  UnusedPilCount = (ReleaseOutsideUnusedPil && (FirmwareFdt != 0)) ?
+                   DarwinFdtUnusedPil ((CONST UINT8 *)(UINTN)FirmwareFdt, UnusedPil, ARRAY_SIZE (UnusedPil)) : 0;
   if (InputsOffset != MAX_UINTN) {
     // The inputs as this map gives them; the records XNU reads come from the map ExitBootServices accepts.
     DarwinDescribeInputs (Map, &MapSize, Capacity, Stride, Address, WindowSize, ExcludedOffset != MAX_UINTN, Inputs);
@@ -1051,10 +1146,18 @@ Boot (
   }
   if (OutsideOffset != MAX_UINTN) {
     // As this map gives it; the table XNU reads comes from the map ExitBootServices accepts.
-    OutsideCount = DarwinOutsideRanges (Map, MapSize, Stride, Address, WindowSize, SIZE_64KB, SIZE_1MB,
-                                        (UINT8 *)(UINTN)(TreeAddress + OutsideOffset), OutsideCapacity, &OutsideBytes);
-    Print (L"DARWINBOOT: free memory outside the window: %lu ranges of %lu, 0x%lx bytes\n",
-           (UINT64)OutsideCount, (UINT64)OutsideCapacity, OutsideBytes);
+    SplashTailBytes = ReleaseOutsideSplashTail ?
+                      DarwinReleaseOutsideSplashTail (Map, &MapSize, Capacity, Stride, Address, WindowSize, Video[0], VideoBytes, SIZE_2MB) : 0;
+    UnusedPilBytes = (UnusedPilCount != 0) ?
+                     DarwinReleaseOutsideReservedRanges (Map, &MapSize, Capacity, Stride, Address, WindowSize, UnusedPil, UnusedPilCount) : 0;
+    OutsideCount = OutsideBootServices
+      ? DarwinOutsideRangesEx (Map, MapSize, Stride, Address, WindowSize, EFI_PAGE_SIZE, EFI_PAGE_SIZE, TRUE,
+                               (UINT8 *)(UINTN)(TreeAddress + OutsideOffset), OutsideCapacity, &OutsideBytes)
+      : DarwinOutsideRanges (Map, MapSize, Stride, Address, WindowSize, SIZE_64KB, SIZE_1MB,
+                             (UINT8 *)(UINTN)(TreeAddress + OutsideOffset), OutsideCapacity, &OutsideBytes);
+    Print (L"DARWINBOOT: free memory outside the window: %lu ranges of %lu, 0x%lx bytes (bs=%u splash-tail=0x%lx pil=0x%lx)\n",
+           (UINT64)OutsideCount, (UINT64)OutsideCapacity, OutsideBytes,
+           OutsideBootServices ? 1U : 0U, SplashTailBytes, UnusedPilBytes);
     for (Index = 0; Index < OutsideCount; Index++) {
       Print (L"DARWINBOOT: outside 0x%lx + 0x%lx\n",
              DarwinRangeBase ((UINT8 *)(UINTN)(TreeAddress + OutsideOffset), Index),
@@ -1125,8 +1228,17 @@ Boot (
       DarwinWriteInputs ((UINT8 *)(UINTN)(TreeAddress + InputsOffset), Inputs);
     }
     if (OutsideOffset != MAX_UINTN) {
-      OutsideCount = DarwinOutsideRanges (Map, MapSize, Stride, Address, WindowSize, SIZE_64KB, SIZE_1MB,
-                                          (UINT8 *)(UINTN)(TreeAddress + OutsideOffset), OutsideCapacity, &OutsideBytes);
+      if (ReleaseOutsideSplashTail) {
+        DarwinReleaseOutsideSplashTail (Map, &MapSize, Capacity, Stride, Address, WindowSize, Video[0], VideoBytes, SIZE_2MB);
+      }
+      if (UnusedPilCount != 0) {
+        DarwinReleaseOutsideReservedRanges (Map, &MapSize, Capacity, Stride, Address, WindowSize, UnusedPil, UnusedPilCount);
+      }
+      OutsideCount = OutsideBootServices
+        ? DarwinOutsideRangesEx (Map, MapSize, Stride, Address, WindowSize, EFI_PAGE_SIZE, EFI_PAGE_SIZE, TRUE,
+                                 (UINT8 *)(UINTN)(TreeAddress + OutsideOffset), OutsideCapacity, &OutsideBytes)
+        : DarwinOutsideRanges (Map, MapSize, Stride, Address, WindowSize, SIZE_64KB, SIZE_1MB,
+                               (UINT8 *)(UINTN)(TreeAddress + OutsideOffset), OutsideCapacity, &OutsideBytes);
     }
     if ((Excluded != NULL) &&
         !DescribeWindow (Map, MapSize, Stride, Address, WindowSize, HeadSize, Excluded, ExcludedCapacity, Args, &ExcludedCount)) {
